@@ -334,6 +334,8 @@ const listed = [...dedupe.values()].map((j) => {
 // Carried over from the site: roles whose source wasn't checked this run (LinkedIn and Wellfound in the cloud) or
 // didn't answer. They drop out a week after they were last confirmed.
 const answered = new Set(stats.filter((s) => s.ok).map((s) => s.company));
+const noAnswer = !answered.size;
+answered.delete("LinkedIn"); // it often cuts a run short, so a role missing from one search is not gone: keep it for the week
 const have = new Set(listed.flatMap((j) => [j.url, `${norm(j.company)}|${norm(j.title)}`]));
 const carried = (published?.jobs ?? []).filter((j) => j.base != null && j.src && !answered.has(j.src) && now - new Date(j.checked) < 7 * 864e5
   && !have.has(j.url) && !(j.via && have.has(`${norm(j.company)}|${norm(j.title)}`))).map(finish);
@@ -343,7 +345,7 @@ for (const s of published?.stats ?? []) if (!stats.some((x) => x.company === s.c
 const wanted = (j) => !(j.pay && (j.pay.max ?? j.pay.min) < profile.minSalaryLpa) && !(j.exp?.max != null && j.exp.max <= profile.minExperience);
 const all = [...listed, ...carried], jobs = all.filter((j) => wanted(j) && (j.fit !== "over" || j.score >= 40)).sort((a, b) => b.score - a.score);
 console.log(`  left out ${all.filter((j) => !wanted(j)).length} roles that state under ₹${profile.minSalaryLpa} LPA or want freshers`);
-if (!answered.size) { console.error("No source answered: keeping the last list"); process.exit(1); }
+if (noAnswer) { console.error("No source answered: keeping the last list"); process.exit(1); }
 
 // forget jobs not seen in ~60 days so seen.json doesn't grow forever
 const live = new Set(jobs.map((j) => j.url));
