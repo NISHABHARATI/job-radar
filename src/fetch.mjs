@@ -268,7 +268,8 @@ function score(job) {
   let fit = "unknown";
   if (exp) fit = exp.min <= myYears ? "fits" : exp.min <= myYears + profile.experienceSlackYears ? "stretch" : "over";
   else if (lvl === "mid" || lvl === "junior") fit = "fits";
-  if (lvl === "senior" && fit !== "over") fit = "stretch"; // a senior title is a stretch even when the years look right
+  // a senior title is a stretch, unless the posting itself asks for no more years than she has (2+ years counts as a fit)
+  if (lvl === "senior" && fit !== "over" && !(exp && exp.min <= myYears)) fit = "stretch";
 
   const why = {
     skills: Math.round(Math.min(1, skillPts / (maxSkill * 0.32)) * 55), // up to 55
@@ -282,6 +283,7 @@ function score(job) {
 }
 // the age part is worked out again on every run, also for roles carried over
 function finish(j) {
+  if (j.fit === "stretch" && j.exp && j.exp.min <= myYears) { j.fit = "fits"; j.base += 25 - j.why.experience; j.why.experience = 25; } // carried over from before this rule
   j.why.age = agePoints(j, j.firstSeen);
   j.score = Math.max(0, Math.min(100, j.base + j.why.age));
   return j;
