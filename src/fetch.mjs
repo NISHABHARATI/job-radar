@@ -6,10 +6,11 @@ import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { loadPublished } from "./published.mjs";
 
 const root = new URL(".", import.meta.url);
-// `--cloud` (GitHub Actions, every 2 hours): only the companies' own job boards. LinkedIn, Wellfound and Gmail stay on
-// the Mac; the roles they found are carried over from the list already on the site.
+// `--cloud` (GitHub Actions): every source, with the sign-ins from Actions secrets. Its logs are public, so it prints nothing about her mail.
+// A source that refuses GitHub's servers keeps the roles the Mac last found for up to a week.
 const CLOUD = process.argv.includes("--cloud");
-const { alertJobs, hasToken } = CLOUD ? { hasToken: async () => false } : await import("./gmail.mjs");
+const { alertJobs, hasToken } = await import("./gmail.mjs");
+let gmail = null; // "ok" or "expired", so the page can say when her alerts have stopped
 const profile = JSON.parse(process.env.JOB_RADAR_PROFILE || await readFile(new URL("profile.json", root)));
 const companies = JSON.parse(await readFile(new URL("companies.json", root)));
 const seenFile = new URL("data/seen.json", root);
@@ -292,7 +293,6 @@ function finish(j) {
 // ---------- run ----------
 const tasks = [];
 for (const [kind, map] of Object.entries(companies)) {
-  if (CLOUD && (kind === "linkedin" || kind === "wellfound")) continue;
   if (kind === "amazon") tasks.push(["Amazon", () => sources.amazon(map)]);
   else if (kind === "linkedin") tasks.push(["LinkedIn", () => sources.linkedin(map)]);
   else if (kind === "wellfound") tasks.push(["Wellfound", () => sources.wellfound(map)]);
@@ -301,10 +301,12 @@ for (const [kind, map] of Object.entries(companies)) {
 // Job-alert emails (Naukri, Instahyre, LinkedIn, Wellfound) from her Gmail, once `npm run gmail:auth` has run.
 if (await hasToken()) tasks.push(["Job alerts (Gmail)", async () => {
   try {
-    const { jobs, messages, counts } = await alertJobs({ days: 7, cacheFile: new URL("data/gmail-cache.json", root) });
-    console.log(`  Gmail: ${messages} alert emails → ${Object.entries(counts).map(([k, n]) => `${k} ${n}`).join(", ") || "no roles"}`);
+    const { jobs, messages, counts } = await alertJobs({ days: 7, cacheFile: CLOUD ? undefined : new URL("data/gmail-cache.json", root) });
+    gmail = "ok";
+    console.log(CLOUD ? "  Gmail: read" : `  Gmail: ${messages} alert emails → ${Object.entries(counts).map(([k, n]) => `${k} ${n}`).join(", ") || "no roles"}`);
     return jobs;
   } catch (e) {
+    if (/expired|revoked/i.test(e.message)) gmail = "expired";
     // The Google app stays in "Testing", so the sign-in lapses every 7 days: say so, once a day.
     const mark = new URL("data/gmail-expired", root), day = now.toLocaleDateString("en-CA");
     if (process.argv.includes("--notify") && /expired|revoked/i.test(e.message) && await readFile(mark, "utf8").catch(() => "") !== day) {
@@ -320,7 +322,7 @@ const results = await pool(tasks, 6, async ([name, fn]) => {
   const all = (await fn().catch((e) => (console.warn(`  ! ${name}: ${e.message}`), []))) ?? [];
   const kept = all.filter((j) => j && titleOk(j.title) && locOk(j.location, j.remote));
   stats.push({ company: name, total: all.length, kept: kept.length, ok: all.length > 0 });
-  console.log(`  ${name.padEnd(16)} ${String(all.length).padStart(4)} roles → ${kept.length} match`);
+  if (!(CLOUD && /Gmail/.test(name))) console.log(`  ${name.padEnd(16)} ${String(all.length).padStart(4)} roles → ${kept.length} match`);
   return kept.map((j) => ({ ...j, src: name }));
 });
 
@@ -372,7 +374,7 @@ for (const [k, v] of Object.entries(seen)) if (!live.has(k) && now - new Date(v)
 
 // the channel the page's "Search now" button uses (listen.mjs on the Mac); a cloud run passes on the one it finds
 const signal = (await readFile(`${process.env.HOME}/.config/job-radar-nisha/search-signal`, "utf8").catch(() => "")).trim() || published?.signal || null;
-const payload = { generatedAt: runAt, myYears, signal, stats: stats.sort((a, b) => b.kept - a.kept), jobs, seen };
+const payload = { generatedAt: runAt, myYears, signal, gmail, stats: stats.sort((a, b) => b.kept - a.kept), jobs, seen };
 await mkdir(new URL("public/", root), { recursive: true });
 await mkdir(new URL("data/", root), { recursive: true });
 await writeFile(new URL("public/jobs.js", root), `window.JOB_DATA = ${JSON.stringify(payload)};\n`);
