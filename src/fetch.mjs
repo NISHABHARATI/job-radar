@@ -6,9 +6,10 @@ import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { loadPublished } from "./published.mjs";
 
 const root = new URL(".", import.meta.url);
-// `--cloud` (GitHub Actions, every 2 hours): only the companies' own job boards. LinkedIn and Wellfound stay on
+// `--cloud` (GitHub Actions, every 2 hours): only the companies' own job boards. LinkedIn, Wellfound and Gmail stay on
 // the Mac; the roles they found are carried over from the list already on the site.
 const CLOUD = process.argv.includes("--cloud");
+const { alertJobs, hasToken } = CLOUD ? { hasToken: async () => false } : await import("./gmail.mjs");
 const profile = JSON.parse(process.env.JOB_RADAR_PROFILE || await readFile(new URL("profile.json", root)));
 const companies = JSON.parse(await readFile(new URL("companies.json", root)));
 const seenFile = new URL("data/seen.json", root);
@@ -295,6 +296,22 @@ for (const [kind, map] of Object.entries(companies)) {
   else if (kind === "wellfound") tasks.push(["Wellfound", () => sources.wellfound(map)]);
   else for (const [token, name] of Object.entries(map)) tasks.push([name, () => sources[kind](token, name)]);
 }
+// Job-alert emails (Naukri, Instahyre, LinkedIn, Wellfound) from her Gmail, once `npm run gmail:auth` has run.
+if (await hasToken()) tasks.push(["Job alerts (Gmail)", async () => {
+  try {
+    const { jobs, messages, counts } = await alertJobs({ days: 7, cacheFile: new URL("data/gmail-cache.json", root) });
+    console.log(`  Gmail: ${messages} alert emails → ${Object.entries(counts).map(([k, n]) => `${k} ${n}`).join(", ") || "no roles"}`);
+    return jobs;
+  } catch (e) {
+    // The Google app stays in "Testing", so the sign-in lapses every 7 days: say so, once a day.
+    const mark = new URL("data/gmail-expired", root), day = now.toLocaleDateString("en-CA");
+    if (process.argv.includes("--notify") && /expired|revoked/i.test(e.message) && await readFile(mark, "utf8").catch(() => "") !== day) {
+      const { execFileSync } = await import("node:child_process");
+      try { execFileSync("osascript", ["-e", 'display notification "Nisha needs to sign in again: cd ~/Documents/Code/job-radar-nisha && npm run gmail:auth" with title "Nisha\'s Job Radar: Gmail sign-in expired"']); await writeFile(mark, day); } catch {}
+    }
+    throw e;
+  }
+}]);
 console.log(`Fetching ${tasks.length} career portals… (you have ~${myYears} yrs experience)`);
 const stats = [];
 const results = await pool(tasks, 6, async ([name, fn]) => {
