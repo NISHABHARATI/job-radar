@@ -19,6 +19,16 @@ const DIR = join(homedir(), ".config", "job-radar-nisha");
 const CLIENT = join(homedir(), ".config", "job-radar", "gmail-client.json");
 // On GitHub the same three come from Actions secrets. That repo's run logs are public, so nothing about the mailbox is printed there.
 const E = process.env, CLOUD = !!E.GMAIL_TOKEN;
+// Google's connection sometimes stalls without closing: give up after 20 seconds and try again, up to three times.
+// The whole answer is read here, so a stall halfway through counts too.
+async function fetch(url, opts = {}) {
+  for (let i = 0; ; i++) {
+    try {
+      const r = await globalThis.fetch(url, { ...opts, signal: AbortSignal.timeout(20e3) });
+      return new Response(await r.arrayBuffer(), { status: r.status, headers: r.headers });
+    } catch (e) { if (i === 2) throw e; }
+  }
+}
 const expected = async () => {
   const a = (E.GMAIL_ADDRESS || await readFile(join(DIR, "gmail-address"), "utf8").catch(() => "")).trim().toLowerCase();
   if (!a) throw new Error("No Gmail address set");
@@ -262,19 +272,20 @@ export async function searchMessages(q, { max = 200 } = {}) {
   await checkMailbox(token);
   const auth = { authorization: `Bearer ${token}` };
   // Gmail answers 403/429 when asked too fast: wait and try again, up to 4 times
-  const fetch = async (url, opts) => { for (let i = 0; ; i++) { const r = await globalThis.fetch(url, opts); if (![403, 429].includes(r.status) || i === 3) return r; await new Promise((ok) => setTimeout(ok, 4000 * (i + 1))); } };
+  const gently = async (url, opts) => { for (let i = 0; ; i++) { const r = await fetch(url, opts); if (![403, 429].includes(r.status) || i === 3) return r; await new Promise((ok) => setTimeout(ok, 4000 * (i + 1))); } };
   const h = auth;
   const ids = [];
   for (let page; ids.length < max;) {
-    const r = await fetch(`${API}/messages?${new URLSearchParams({ q, maxResults: "100", ...(page ? { pageToken: page } : {}) })}`, { headers: h });
+    const r = await gently(`${API}/messages?${new URLSearchParams({ q, maxResults: "100", ...(page ? { pageToken: page } : {}) })}`, { headers: h });
     if (!r.ok) throw new Error(`Gmail list failed: HTTP ${r.status} ${CLOUD ? "" : (await r.text()).replace(/\s+/g, " ").slice(0, 200)}`);
     const j = await r.json();
     ids.push(...(j.messages ?? []).map((m) => m.id));
     if (!(page = j.nextPageToken)) break;
   }
-  const out = [];
-  for (const id of ids.slice(0, max)) {
-    const r = await fetch(`${API}/messages/${id}?format=full`, { headers: h });
+  const out = [], todo = ids.slice(0, max);
+  // five at a time: one by one, two months of mail takes minutes
+  await Promise.all(Array.from({ length: 5 }, async () => { for (let id; (id = todo.shift());) {
+    const r = await gently(`${API}/messages/${id}?format=full`, { headers: h });
     if (!r.ok) continue;
     const m = await r.json();
     const hdr = (n) => m.payload?.headers?.find((x) => x.name.toLowerCase() === n)?.value ?? "";
@@ -282,7 +293,7 @@ export async function searchMessages(q, { max = 200 } = {}) {
     // some mail (LinkedIn's application updates) has a text part with only the footer: read the HTML part then
     const real = text.replace(/https?:\S+/g, "").replace(/\s+/g, " ").length;
     out.push({ id, date: new Date(+m.internalDate).toISOString(), from: hdr("from"), subject: hdr("subject"), body: html && real < 700 ? htmlToText(html) : text || htmlToText(html) });
-  }
+  } }));
   return out;
 }
 

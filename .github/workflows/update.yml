@@ -3,34 +3,67 @@ on:
   schedule:
     - cron: "17 */2 * * *"
   workflow_dispatch:
+    inputs:
+      id:
+        description: Filled in by the button on the page
+        default: ""
+      only:
+        description: '"tracker" leaves the job search out'
+        default: ""
 permissions:
   contents: write
 concurrency:
   group: update-jobs
   cancel-in-progress: false
+env:
+  SITE_PASSCODE: ${{ secrets.SITE_PASSCODE }}
+  JOB_RADAR_PUBLISHED: ${{ github.workspace }}/jobs-data.js
+  JOB_RADAR_RELAY: https://job-radar-relay.freesearch.workers.dev
+  ASKED: ${{ inputs.id }}
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Say it started
+        run: node src/report.mjs started "$ASKED"
       - name: Fetch and lock the job list
+        if: inputs.only != 'tracker'
         env:
-          SITE_PASSCODE: ${{ secrets.SITE_PASSCODE }}
           JOB_RADAR_PROFILE: ${{ secrets.JOB_RADAR_PROFILE }}
-          JOB_RADAR_PUBLISHED: ${{ github.workspace }}/jobs-data.js
+          GMAIL_CLIENT: ${{ secrets.GMAIL_CLIENT }}
+          GMAIL_TOKEN: ${{ secrets.GMAIL_TOKEN }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
         run: |
           test -n "$SITE_PASSCODE" && test -n "$JOB_RADAR_PROFILE"
           node src/fetch.mjs --cloud
           node src/lock-jobs.mjs jobs-data.js
+      - name: Gmail to tracker
+        id: tracker
+        continue-on-error: true
+        env:
+          GMAIL_CLIENT: ${{ secrets.GMAIL_CLIENT }}
+          GMAIL_TOKEN: ${{ secrets.GMAIL_TOKEN }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+        run: node src/tracker.mjs tracker-data.js
       - name: Publish
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add jobs-data.js
-          git commit -q -m "Update jobs $(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M')"
-          # rejected only when the Mac published meanwhile: its list is newer, so leave it
-          git push -q || echo "a newer list was just published"
+          say="Update $(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M')"
+          git add jobs-data.js; [ ! -f tracker-data.js ] || git add tracker-data.js
+          git diff --cached --quiet && exit 0
+          git commit -q -m "$say"
+          git push -q && exit 0
+          # the Mac published meanwhile: its job list is newer, so keep that and add only the tracker, which is written here alone
+          git fetch -q origin main && git reset -q --soft origin/main && git checkout -q origin/main -- jobs-data.js
+          git reset -q && git add tracker-data.js && git commit -q -m "$say" && git push -q
+      - name: Say how it went
+        if: always()
+        run: node src/report.mjs "$OUTCOME" "$ASKED"
+        env:
+          OUTCOME: ${{ job.status == 'success' && (inputs.only != 'tracker' || steps.tracker.outcome == 'success') && 'done' || 'failed' }}
