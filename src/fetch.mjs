@@ -374,7 +374,9 @@ for (const [k, v] of Object.entries(seen)) if (!live.has(k) && now - new Date(v)
 
 // the channel the page's "Search now" button uses (listen.mjs on the Mac); a cloud run passes on the one it finds
 const signal = (await readFile(`${process.env.HOME}/.config/job-radar-nisha/search-signal`, "utf8").catch(() => "")).trim() || published?.signal || null;
-const payload = { generatedAt: runAt, myYears, signal, gmail, stats: stats.sort((a, b) => b.kept - a.kept), jobs, seen };
+// the key that locks ticks and tracker edits before they go to the relay (ui.html, "the same on every device")
+const sync = (await readFile(`${process.env.HOME}/.config/job-radar-nisha/sync-key`, "utf8").catch(() => "")).trim() || published?.sync || null;
+const payload = { generatedAt: runAt, myYears, signal, sync, gmail, stats: stats.sort((a, b) => b.kept - a.kept), jobs, seen };
 await mkdir(new URL("public/", root), { recursive: true });
 await mkdir(new URL("data/", root), { recursive: true });
 await writeFile(new URL("public/jobs.js", root), `window.JOB_DATA = ${JSON.stringify(payload)};\n`);

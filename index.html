@@ -416,6 +416,7 @@ body.locked > :not(.gate):not(script){display:none!important}
 <main class="wrap">
   <section class="board only-jobs" aria-label="Jobs">
     <div class="list">
+      <p class="paused" id="syncNote" hidden>Your ticks and edits aren't reaching your other devices right now. They are saved here and will be sent as soon as the connection works.</p>
       <p class="paused" id="gmailNote" hidden>New roles from Gmail alerts are paused: the Gmail sign-in has expired. Everything else is still updating.</p>
       <div class="cards" id="cards" role="listbox" aria-label="Job results" tabindex="-1"></div>
       <details class="list-foot"><summary id="updated">Sources</summary><div class="sources" id="sources"></div></details>
@@ -463,7 +464,9 @@ let D = window.JOB_DATA; // on the public site this stays empty until the passco
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const store = { get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
+const SHARED = new Set(["done", "saved", "applied", "tracker", "trackerDeleted", "trackerSync"].map((k) => P + k)); // what your other devices get too, see "the same on every device"
+let notes = null; // filled in below, once the saved state is read
+const store = { get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} if (SHARED.has(k)) noteChange(); } };
 
 const I = {
   save: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M6 3h12v18l-6-4.5L6 21z"/></svg>',
@@ -584,7 +587,118 @@ function mergeFile(F) {
   }
   if (firstFill && apps.length) gmailNews.push(`loaded ${apps.length} applications`);
   apps.sort((x, y) => (y.updated ?? "").localeCompare(x.updated ?? ""));
-  store.set(P + "trackerSync", synced); store.set(P + "tracker", apps);
+  // a change that came from an email is as old as that email's reading, so an edit you made since wins on every device
+  newsTimes = Object.fromEntries(F.rows.flatMap((f) => [["r:" + f.id, f.rev ?? 0], ["g:" + f.id, f.rev ?? 0]]));
+  store.set(P + "trackerSync", synced); store.set(P + "tracker", apps); newsTimes = null;
+}
+
+// ---------- the same on every device ----------
+// Ticks, saved roles and tracker edits are kept as single notes, key → [value, time it changed]. Two devices are put together
+// note by note and the later change wins, so nothing is lost when both were used. The relay holds one copy, locked here first
+// with a key from the locked job list (D.sync), which is never sent anywhere.
+// Keys: d: ticked off, s: saved, a: applied, r: tracker row, x: row you deleted, g: last Gmail news used for a row.
+const rowKey = (a) => "r:" + (a.fileId ?? a.id);
+const js = (v) => JSON.stringify(v);
+function notesNow() {
+  const o = {};
+  for (const [id, d] of done) o["d:" + id] = d;
+  for (const id of saved) o["s:" + id] = 1;
+  for (const id of applied) o["a:" + id] = 1;
+  for (const id of deletedIds) o["x:" + id] = 1;
+  for (const a of apps) o[rowKey(a)] = a;
+  for (const [id, rev] of Object.entries(store.get(P + "trackerSync", {}))) o["g:" + id] = rev;
+  return JSON.parse(js(o));
+}
+notes = store.get(P + "notes", null); let newsTimes = null, syncTimer;
+const withTabs = () => mergeNotes(notes, store.get(P + "notes", {})); // another tab may have written meanwhile
+const keepNotes = () => store.set(P + "notes", withTabs());
+// Called after every change of a shared item: whatever differs from the notes has just been changed here.
+function noteChange() {
+  if (!notes) return;
+  const cur = notesNow(), t = Date.now(); let hit = false;
+  for (const k in cur) if (js(cur[k]) !== js(notes[k]?.[0])) { const was = notes[k]?.[1] ?? 0; notes[k] = [cur[k], newsTimes && k in newsTimes ? Math.max(newsTimes[k], was) : Math.max(t, was + 1)]; hit = true; }
+  for (const k in notes) if (notes[k][0] !== null && !(k in cur)) { notes[k] = [null, Math.max(t, notes[k][1] + 1)]; hit = true; }
+  if (hit) { keepNotes(); clearTimeout(syncTimer); syncTimer = setTimeout(sync, 1200); }
+}
+function pick(k, a, b) {
+  if (!a || !b) return a ?? b;
+  if (k[0] === "g") return (a[0] ?? -1) >= (b[0] ?? -1) ? a : b;
+  if (a[1] !== b[1]) return a[1] > b[1] ? a : b;
+  if (a[0] === null || b[0] === null) return a[0] === null ? b : a;
+  if (k[0] === "r" && (a[0].updated ?? "") !== (b[0].updated ?? "")) return (a[0].updated ?? "") > (b[0].updated ?? "") ? a : b;
+  return js(a[0]) >= js(b[0]) ? a : b;
+}
+function mergeNotes(a, b) {
+  const o = {}, old = Date.now() - 130 * 864e5;
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const n = pick(k, a[k], b[k]);
+    if (k[0] === "d" && (n[0] === null ? n[1] : +new Date(n[0])) < old) continue; // ticks are forgotten after 120 days
+    o[k] = n;
+  }
+  return o;
+}
+const sameNotes = (a, b) => { const A = Object.keys(a); return A.length === Object.keys(b).length && A.every((k) => b[k] && a[k][1] === b[k][1] && js(a[k][0]) === js(b[k][0])); };
+// Puts the notes into what the page shows and keeps.
+function useNotes() {
+  const on = (p) => Object.entries(notes).filter(([k, [v]]) => k[0] === p && v !== null).map(([k, [v]]) => [k.slice(2), v]);
+  const fill = (set, p) => { set.clear(); for (const [id] of on(p)) set.add(id); };
+  fill(saved, "s"); fill(applied, "a"); fill(deletedIds, "x");
+  done.clear(); for (const [id, d] of on("d")) if (Date.now() - new Date(d) < 120 * 864e5) done.set(id, d);
+  apps = on("r").filter(([id]) => !deletedIds.has(id)).map(([, a]) => ({ ...a })).sort((x, y) => (y.updated ?? "").localeCompare(x.updated ?? "") || (y.applied ?? "").localeCompare(x.applied ?? ""));
+  const keep = (k, v) => { try { localStorage.setItem(P + k, js(v)); } catch {} };
+  keep("saved", [...saved]); keep("applied", [...applied]); keep("trackerDeleted", [...deletedIds]); keep("done", Object.fromEntries(done)); keep("tracker", apps); keep("trackerSync", Object.fromEntries(on("g")));
+}
+function showNotes() { const y = scrollY; trackerBadge(); if (document.body.dataset.view === "tracker") renderTracker(); else render(); scrollTo(0, y); }
+if (notes) useNotes();
+else {
+  // First time in this browser. When these were changed isn't known, so they count as old: as old as the Gmail news in them.
+  notes = {}; const revs = store.get(P + "trackerSync", {});
+  for (const [k, v] of Object.entries(notesNow())) notes[k] = [v, k[0] === "r" ? (revs[k.slice(2)] ?? 0) + 1 : 1];
+  store.set(P + "notes", notes);
+}
+addEventListener("storage", (e) => { // the same page in another tab
+  if (e.key !== P + "notes" || !D || document.body.classList.contains("locked") || midAction()) return;
+  const all = withTabs(); if (sameNotes(all, notes)) return;
+  notes = all; useNotes(); showNotes();
+});
+
+let syncRev = -1, syncSeen = {}, syncBusy = false, syncAgain = false, syncFails = 0;
+const syncKey = (use) => crypto.subtle.importKey("raw", Uint8Array.from(D.sync.match(/../g), (h) => parseInt(h, 16)), "AES-GCM", false, [use]);
+const through = async (bytes, stream) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
+const toB64 = (u) => { let t = ""; for (let i = 0; i < u.length; i += 8192) t += String.fromCharCode(...u.subarray(i, i + 8192)); return btoa(t); };
+async function lockNotes(n) {
+  const iv = crypto.getRandomValues(new Uint8Array(12)), plain = await through(new TextEncoder().encode(js(n)), new CompressionStream("gzip"));
+  return { iv: toB64(iv), data: toB64(new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await syncKey("encrypt"), plain))) };
+}
+async function openNotes(b) {
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64(b.iv) }, await syncKey("decrypt"), b64(b.data));
+  return JSON.parse(new TextDecoder().decode(await through(plain, new DecompressionStream("gzip"))));
+}
+async function sync() {
+  if (!R.relay || !D?.signal || !D.sync) return;
+  if (syncBusy) { syncAgain = true; return; }
+  syncBusy = true; syncAgain = false; let later = 0;
+  const url = `${R.relay}/${D.signal}/sync`, ask = (u, o) => fetch(u, { ...o, signal: AbortSignal.timeout(15e3) });
+  try {
+    const got = await ask(`${url}?rev=${syncRev}`); if (!got.ok) throw new Error("relay");
+    let theirs = await got.json();
+    for (let i = 0; i < 5; i++) {
+      if (theirs.blob) syncSeen = await openNotes(theirs.blob);
+      syncRev = theirs.rev;
+      const all = mergeNotes(withTabs(), syncSeen);
+      if (!sameNotes(all, notes)) { if (midAction()) { later = 5e3; break; } notes = all; store.set(P + "notes", notes); useNotes(); showNotes(); }
+      if (sameNotes(notes, syncSeen)) break;
+      const mine = JSON.parse(js(notes));
+      const put = await ask(url, { method: "POST", headers: { "content-type": "application/json" }, body: js({ base: syncRev, blob: await lockNotes(mine) }) });
+      if (put.ok) { syncRev = (await put.json()).rev; syncSeen = mine; break; }
+      if (put.status !== 409) throw new Error("relay");
+      theirs = await put.json(); // another device was first: put that together with ours and try again
+    }
+    syncFails = 0;
+  } catch { syncFails++; syncRev = -1; }
+  $("#syncNote").hidden = syncFails < 3;
+  syncBusy = false;
+  if (syncAgain || later) { clearTimeout(syncTimer); syncTimer = setTimeout(sync, later || 300); }
 }
 mergeFile(window.TRACKER_FILE);
 
@@ -1102,7 +1216,11 @@ function start() {
   if (D) init();
   else $("#cards").innerHTML = `<div class="empty"><h3>No job data yet</h3><p>Run <code>npm run update</code> in the job-radar folder, then reload.</p></div>`;
   setView(store.get(P + "view", "jobs"));
-  autoUnlock();
+  // your other devices first, then Gmail's news on top of them
+  Promise.race([sync(), new Promise((ok) => setTimeout(ok, 5e3))]).then(autoUnlock);
+  setInterval(() => document.hidden || sync(), 60e3);
+  for (const ev of ["focus", "online"]) addEventListener(ev, sync);
+  document.addEventListener("visibilitychange", sync); // also sends the last change when you leave
   if (gmailNews.length) { toast(`From Gmail: ${gmailNews.slice(0, 2).join(", ")}${gmailNews.length > 2 ? ` and ${gmailNews.length - 2} more` : ""}`); gmailNews = []; }
   setInterval(checkForUpdates, LIVE_EVERY);
   document.addEventListener("visibilitychange", checkForUpdates);
@@ -1172,9 +1290,8 @@ async function updateTracker() {
   if (!((F.checkedAt ?? "") > (window.TRACKER_FILE?.checkedAt ?? ""))) return false;
   if (midAction()) return true;
   if (got.name === "TRACKER_ENCRYPTED") window.TRACKER_ENCRYPTED = got.value;
-  // another tab may have changed the tracker since this one loaded it: start from what is saved, not from memory
-  apps = store.get(P + "tracker", apps);
-  deletedIds.clear(); for (const id of store.get(P + "trackerDeleted", [])) deletedIds.add(id);
+  // another tab or device may have changed the tracker since this one loaded it
+  await sync(); notes = withTabs(); useNotes();
   const y = scrollY; await unlocked(F); scrollTo(0, y);
   return false;
 }
