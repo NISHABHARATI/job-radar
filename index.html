@@ -702,7 +702,7 @@ async function sync() {
 }
 mergeFile(window.TRACKER_FILE);
 
-// On the public site the tracker comes encrypted with the site passcode (encrypt.mjs), so unlocking the page opens it too.
+// On the public site the tracker comes encrypted with the site passcode (tracker.mjs), so unlocking the page opens it too.
 const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const unb64 = (u) => btoa(String.fromCharCode(...u));
 async function deriveKey(pass, E) {
